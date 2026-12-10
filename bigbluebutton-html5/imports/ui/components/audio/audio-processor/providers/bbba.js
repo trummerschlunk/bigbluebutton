@@ -30,7 +30,13 @@ const BBBA_DEFAULTS = {
 const loadedFiles = {
   // BBBA-mapi.wasm or BBBA-nosimd-mapi.wasm, depending on the browser
   wasmURL: null,
-  // compiled WebAssembly.Module, shared by every processor instance
+  // the raw wasm, downloaded once. The worklet gets a copy and compiles it
+  // there: Chrome cannot receive a compiled WebAssembly.Module in an
+  // AudioWorklet (the message fails and the worklet asks for the bytes), so a
+  // module compiled here first was a second download and a wasted compile.
+  wasmBytes: null,
+  // compiled WebAssembly.Module, only for the ScriptProcessor fallback, which
+  // runs on the main thread; a Promise, created on first use
   wasmModule: null,
   // BBBA-mapi.js (emscripten glue)
   wasmJS: null,
@@ -56,19 +62,18 @@ const fetchOk = (url) => fetch(url, fetchOpts).then((resp) => {
 
 const fetchBytes = (url) => fetchOk(url).then((resp) => resp.arrayBuffer());
 
-// Compile while the file downloads. compileStreaming needs the server to send
-// Content-Type: application/wasm; compile from the bytes when it does not.
-const compileWasm = (url) => {
-  if (typeof WebAssembly.compileStreaming !== 'function') {
-    return fetchBytes(url).then((bytes) => WebAssembly.compile(bytes));
+// a transferable copy, so the kept bytes stay usable for the next processor
+const wasmBytesCopy = () => loadedFiles.wasmBytes.slice(0);
+
+// compile on the main thread, for the ScriptProcessor fallback only
+const compiledWasmModule = () => {
+  if (!loadedFiles.wasmModule) {
+    loadedFiles.wasmModule = WebAssembly.compile(loadedFiles.wasmBytes);
+    loadedFiles.wasmModule.catch(() => { loadedFiles.wasmModule = null; });
   }
-  return WebAssembly.compileStreaming(fetchOk(url))
-    .catch(() => fetchBytes(url).then((bytes) => WebAssembly.compile(bytes)));
+  return loadedFiles.wasmModule;
 };
 
-// create audio worklet or script processor
-// we rely on script processor because worklets must run at 128 block size,
-// which is not possible on low-spec machines
 // Firefox implements createMediaStreamTrackSource, which taps the track rather
 // than going through the stream-level plumbing of createMediaStreamSource. That
 // is the better behaved path there; Chrome does not implement it.
@@ -87,11 +92,20 @@ const createSourceNode = (audioContext, stream) => {
 // contexts that already have the worklet module added
 const contextsWithModule = new WeakSet();
 
+// Create an AudioWorklet, or a ScriptProcessor where AudioWorklet is missing.
+// Android used to always get the ScriptProcessor, for low-spec devices that
+// could not keep up with 128-frame worklet blocks. That cost about 340 ms of
+// extra delay (two 8192-frame buffers at 48 kHz) on every Android device, and
+// put the DSP on the main thread. Current Android browsers run the worklet
+// fine, and it adds one 128-frame block (~3 ms).
+const workletSupported = (audioContext) => typeof AudioWorkletNode !== 'undefined'
+  && !!audioContext.audioWorklet;
+
 const createWasmProcessor = (audioContext, stream) => new Promise((resolve, reject) => {
   const contextSource = createSourceNode(audioContext, stream);
   const contextDestination = audioContext.createMediaStreamDestination();
 
-  if (!navigator.userAgent.match(/Android/i)) {
+  if (workletSupported(audioContext)) {
     // Using Audio Worklet
     // addModule re-runs the worklet script, and registerProcessor throws
     // NotSupportedError on a duplicate name. Harmless while every call gets a
@@ -138,26 +152,27 @@ const createWasmProcessor = (audioContext, stream) => new Promise((resolve, reje
           case 'error':
             reject(event.data.error);
             break;
-          case 'need-bytes':
-            // this browser cannot pass a compiled module to the worklet
-            fetchBytes(loadedFiles.wasmURL).then((bytes) => {
-              processor.port.postMessage({ type: 'init', wasm: bytes }, [bytes]);
-            }).catch(reject);
+          case 'need-bytes': {
+            // the worklet could not read the message; send the bytes again
+            const retry = wasmBytesCopy();
+            processor.port.postMessage({ type: 'init', wasm: retry }, [retry]);
             break;
+          }
           default:
             break;
         }
       };
-      // The compiled module is shared with the worklet instead of copied.
-      processor.port.postMessage({ type: 'init', wasm: loadedFiles.wasmModule });
+      // the worklet compiles and instantiates the bytes once per context
+      const bytes = wasmBytesCopy();
+      processor.port.postMessage({ type: 'init', wasm: bytes }, [bytes]);
     }).catch(reject);
     return;
   }
 
   // fallback with createScriptProcessor follows here
 
-  // execute JS to expose the emscripten load module function. Android only:
-  // without a worklet there is no module to put the glue in, so this path
+  // execute JS to expose the emscripten load module function. Only without
+  // AudioWorklet: then there is no module to put the glue in, so this path
   // still needs a CSP with 'unsafe-eval'.
   // eslint-disable-next-line no-new-func
   const jsfnBbba = new Function(`${loadedFiles.wasmJS}return mapi_bbba;`);
@@ -172,10 +187,9 @@ const createWasmProcessor = (audioContext, stream) => new Promise((resolve, reje
   // create the wasm module and instance
   createModuleBbba({
     instantiateWasm: (imports, successCallback) => {
-      WebAssembly.instantiate(loadedFiles.wasmModule, imports)
-        .then((instance) => {
-          successCallback(instance, loadedFiles.wasmModule);
-        })
+      compiledWasmModule()
+        .then((wasmModule) => WebAssembly.instantiate(wasmModule, imports)
+          .then((instance) => successCallback(instance, wasmModule)))
         .catch(reject);
       return {};
     },
@@ -257,12 +271,13 @@ const loadFiles = () => {
   const wasmURL = `${basepath}BBBA${suffix}-mapi.wasm`;
 
   loadPromise = Promise.all([
-    compileWasm(wasmURL),
+    fetchBytes(wasmURL),
     fetchOk(`${basepath}BBBA${suffix}-mapi.js`).then((resp) => resp.text()),
     fetchOk(`${basepath}mapi-proc.js`).then((resp) => resp.text()),
-  ]).then(([wasmModule, wasmJS, worklet]) => {
+  ]).then(([wasmBytes, wasmJS, worklet]) => {
     loadedFiles.wasmURL = wasmURL;
-    loadedFiles.wasmModule = wasmModule;
+    loadedFiles.wasmBytes = wasmBytes;
+    loadedFiles.wasmModule = null;
     loadedFiles.wasmJS = wasmJS;
     loadedFiles.worklet = worklet;
     return true;
